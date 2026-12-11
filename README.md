@@ -40,7 +40,8 @@ it is written by hand and checked before use (see "How grading works").
 | Tools | `sql_agent/tools.py` | `list_tables`, `describe_table`, `run_sql`, with strict JSON schemas |
 | Agent loop | `sql_agent/agent.py` | Claude Messages API tool-use loop with a step limit, per-run token accounting, and JSONL traces |
 | Settings | `sql_agent/config.py` | Loads `.env` without overriding variables already set in the shell |
-| MCP server | `sql_agent/mcp_server.py` | The same three tools over the Model Context Protocol (stdio), usable by any MCP client |
+| MCP server | `sql_agent/mcp_server.py` | The same three tools over the Model Context Protocol (stdio), usable by any MCP client. Tool descriptions come from `tools.py`. |
+| MCP agent | `sql_agent/mcp_agent.py` | The same agent loop, but every tool call goes through the MCP server, so the eval can test the MCP path |
 | Eval | `eval/` | `questions.json` (31: 28 answerable, 3 unanswerable) and `questions_hard.json` (22: 20 answerable, 2 false-premise) |
 
 Safety is enforced in code, not in the prompt. A `DROP TABLE` from the model is rejected by the
@@ -61,6 +62,19 @@ Base by category: lookup 5/5, aggregate 5/5, join 5/5, multi-hop 5/5, time 4/4, 
 unanswerable 3/3. Hard by category: window, percentage, self-join, anti-join, running total,
 rank-in-group, median, year-over-year, distinct count, multi-hop, HAVING, and false premise,
 all passing.
+
+### Through the MCP server
+
+The same 53 questions, with the agent calling its tools through the MCP server over stdio
+(`scripts/run_mcp_eval.py`, which uses `sql_agent/mcp_agent.py`). Same model, effort and grader.
+
+| Question set | Questions | Task success | SQL errors | Avg tool calls | Avg tokens per question (in / out) | Median latency |
+|---|---|---|---|---|---|---|
+| Base + hard, via MCP | 53 | 53 of 53 | 0 | 1.8 | about 4,000 / 230 | 6.3 s |
+
+This shows the MCP path works end to end: every tool call the agent made was served by the MCP
+server, and the answers were graded the same way. It does not show that MCP makes the agent
+better. The gateway's per-token price is not published, so cost is not reported.
 
 Cost is not reported: the gateway model has no public per-token price.
 
@@ -100,9 +114,34 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m eval.run_eval --sleep 15
 .\.venv\Scripts\python.exe -m eval.run_eval --set hard --sleep 15
 
-# MCP server over stdio
+# MCP server over stdio (starts and waits for a client; press Ctrl+C to stop)
 .\.venv\Scripts\python.exe -m sql_agent.mcp_server
+
+# Run the eval with the agent calling its tools through the MCP server
+$env:PYTHONPATH = (Get-Location).Path
+.\.venv\Scripts\python.exe scripts\run_mcp_eval.py --set both --sleep 15
 ```
+
+### Connecting an MCP client
+
+The server speaks MCP over stdio, so a client starts it as a subprocess. Add this to the client's
+MCP config, replacing the paths with your own:
+
+```json
+{
+  "mcpServers": {
+    "chinook-sql": {
+      "command": "C:\\Users\\admin\\Desktop\\ssk's jupy\\claude\\sql-agent\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "sql_agent.mcp_server"],
+      "cwd": "C:\\Users\\admin\\Desktop\\ssk's jupy\\claude\\sql-agent"
+    }
+  }
+}
+```
+
+Tested: our own MCP client (`tests/test_mcp.py`) lists the three tools, runs queries and gets
+rejected writes. **Not tested:** Claude Desktop. The config above follows the standard MCP stdio
+format, but check the client's documentation for where its config file lives.
 
 Default model: `claude-opus-5-5`, or `ANTHROPIC_MODEL` from `.env`. Change with `--model` /
 `--effort`, or the `SQL_AGENT_MODEL` environment variable.
@@ -118,6 +157,7 @@ not contain the thing asked about. Generic negations such as "is not" do not cou
 
 Limits, stated plainly:
 - 53 questions in two small sets; one question moves a set's success rate by 3-5 points.
+- The MCP run is a second run of the same questions, not new evidence about the questions.
 - The unanswerable check is a phrase heuristic, tuned on the answers it was tested with.
 - One run per set; model output varies between runs, so a second run could differ by a question or two.
 - Reference queries were checked for ties at the cutoff and for row counts
