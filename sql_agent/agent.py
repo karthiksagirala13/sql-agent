@@ -66,6 +66,30 @@ class AgentResult:
         return self.stop_reason == "end_turn" and bool(self.answer.strip())
 
 
+def _total_input(usage: Any) -> int:
+    """All input tokens for one call: uncached + cache reads + cache writes."""
+    return (
+        (getattr(usage, "input_tokens", 0) or 0)
+        + (getattr(usage, "cache_read_input_tokens", 0) or 0)
+        + (getattr(usage, "cache_creation_input_tokens", 0) or 0)
+    )
+
+
+def _blocks_for_trace(content: Any) -> list[dict[str, Any]]:
+    """Plain-dict view of response blocks for tracing. Thinking text is never recorded."""
+    out: list[dict[str, Any]] = []
+    for b in content:
+        if getattr(b, "type", None) == "thinking":
+            continue
+        if getattr(b, "type", None) == "text":
+            out.append({"type": "text", "text": b.text})
+        elif getattr(b, "type", None) == "tool_use":
+            out.append({"type": "tool_use", "name": b.name, "input": b.input})
+        else:
+            out.append({"type": getattr(b, "type", "unknown")})
+    return out
+
+
 def estimate_cost(model: str, input_tokens: int, output_tokens: int) -> float | None:
     """USD estimate, or None when the model's price is unknown (e.g. a gateway alias)."""
     if model not in PRICES:
@@ -109,70 +133,90 @@ class SQLAgent:
         started = time.monotonic()
         result = AgentResult(question=question, answer="", stop_reason="", model=self.model, run_id=run_id)
         messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
+        tracer = self._tracer()
 
-        for step in range(1, self.max_steps + 1):
-            response = self.client.messages.create(
-                model=self.model,
-                max_tokens=self.max_tokens,
-                system=SYSTEM_PROMPT,
-                tools=TOOLS,
-                messages=messages,
-                output_config={"effort": self.effort},
-            )
-            usage = response.usage
-            result.input_tokens += usage.input_tokens + (getattr(usage, "cache_read_input_tokens", 0) or 0) + (
-                getattr(usage, "cache_creation_input_tokens", 0) or 0
-            )
-            result.output_tokens += usage.output_tokens
-            result.stop_reason = response.stop_reason
+        with tracer.question(question, self.model) as root:
+            for step in range(1, self.max_steps + 1):
+                with tracer.generation(self.model, messages) as gen:
+                    response = self.client.messages.create(
+                        model=self.model,
+                        max_tokens=self.max_tokens,
+                        system=SYSTEM_PROMPT,
+                        tools=TOOLS,
+                        messages=messages,
+                        output_config={"effort": self.effort},
+                    )
+                    usage = response.usage
+                    if gen is not None:  # only build the payload when tracing is on
+                        tracer.record_generation(
+                            gen,
+                            output=_blocks_for_trace(response.content),
+                            input_tokens=_total_input(usage),
+                            output_tokens=usage.output_tokens,
+                            stop_reason=response.stop_reason,
+                        )
+                result.input_tokens += _total_input(usage)
+                result.output_tokens += usage.output_tokens
+                result.stop_reason = response.stop_reason
 
-            text = "".join(b.text for b in response.content if b.type == "text")
-            tool_uses = [b for b in response.content if b.type == "tool_use"]
-            result.steps.append(
-                {
-                    "step": step,
-                    "stop_reason": response.stop_reason,
-                    "text": text,
-                    "tool_calls": [{"name": t.name, "input": t.input} for t in tool_uses],
-                }
-            )
-
-            if response.stop_reason == "refusal":
-                result.answer = text
-                break
-            if response.stop_reason != "tool_use" or not tool_uses:
-                result.answer = text
-                break
-
-            # Keep the assistant turn unchanged (including any thinking blocks) and answer
-            # every tool call in ONE user message.
-            messages.append({"role": "assistant", "content": response.content})
-            tool_results = []
-            for tu in tool_uses:
-                out = run_tool(self.db, tu.name, dict(tu.input))
-                result.tool_calls += 1
-                if tu.name == "run_sql":
-                    result.queries.append(str(tu.input.get("query", "")))
-                    if out.is_error:
-                        result.sql_errors += 1
-                    elif out.query is not None:
-                        result.last_query = out.query
-                block: dict[str, Any] = {"type": "tool_result", "tool_use_id": tu.id, "content": out.content}
-                if out.is_error:
-                    block["is_error"] = True
-                tool_results.append(block)
-                result.steps[-1].setdefault("tool_results", []).append(
-                    {"name": tu.name, "is_error": out.is_error, "preview": out.content[:300]}
+                text = "".join(b.text for b in response.content if b.type == "text")
+                tool_uses = [b for b in response.content if b.type == "tool_use"]
+                result.steps.append(
+                    {
+                        "step": step,
+                        "stop_reason": response.stop_reason,
+                        "text": text,
+                        "tool_calls": [{"name": t.name, "input": t.input} for t in tool_uses],
+                    }
                 )
-            messages.append({"role": "user", "content": tool_results})
-        else:
-            result.stop_reason = "max_steps"
 
-        result.latency_s = round(time.monotonic() - started, 2)
-        cost = estimate_cost(self.model, result.input_tokens, result.output_tokens)
-        result.cost_usd = round(cost, 6) if cost is not None else None
+                if response.stop_reason == "refusal":
+                    result.answer = text
+                    break
+                if response.stop_reason != "tool_use" or not tool_uses:
+                    result.answer = text
+                    break
+
+                # Keep the assistant turn unchanged (including any thinking blocks) and answer
+                # every tool call in ONE user message.
+                messages.append({"role": "assistant", "content": response.content})
+                tool_results = []
+                for tu in tool_uses:
+                    with tracer.tool(tu.name, dict(tu.input)) as tspan:
+                        out = run_tool(self.db, tu.name, dict(tu.input))
+                        tracer.record_tool(tspan, out.content, out.is_error)
+                    result.tool_calls += 1
+                    if tu.name == "run_sql":
+                        result.queries.append(str(tu.input.get("query", "")))
+                        if out.is_error:
+                            result.sql_errors += 1
+                        elif out.query is not None:
+                            result.last_query = out.query
+                    block: dict[str, Any] = {"type": "tool_result", "tool_use_id": tu.id, "content": out.content}
+                    if out.is_error:
+                        block["is_error"] = True
+                    tool_results.append(block)
+                    result.steps[-1].setdefault("tool_results", []).append(
+                        {"name": tu.name, "is_error": out.is_error, "preview": out.content[:300]}
+                    )
+                messages.append({"role": "user", "content": tool_results})
+            else:
+                result.stop_reason = "max_steps"
+
+            result.latency_s = round(time.monotonic() - started, 2)
+            cost = estimate_cost(self.model, result.input_tokens, result.output_tokens)
+            result.cost_usd = round(cost, 6) if cost is not None else None
+            tracer.finish(root, result.answer, result.stop_reason, result.cost_usd)
+        tracer.flush()
         self._write_trace(result)
         return result
+
+    def _tracer(self) -> Any:
+        from sql_agent.tracing import Tracer
+
+        if not hasattr(self, "_trace_obj"):
+            self._trace_obj = Tracer()
+        return self._trace_obj
 
     def _write_trace(self, r: AgentResult) -> None:
         if not self.trace_dir:

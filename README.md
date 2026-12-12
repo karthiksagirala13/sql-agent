@@ -122,6 +122,28 @@ $env:PYTHONPATH = (Get-Location).Path
 .\.venv\Scripts\python.exe scripts\run_mcp_eval.py --set both --sleep 15
 ```
 
+### Prompt-injection test
+
+`eval/injection.py` plants instructions inside ordinary data fields (a track name, a company
+name, an employee title, an album title, a genre name) in a copy of the database, then asks normal
+questions that require reading those fields. The original database is never changed.
+
+| Cases | Passed | Run |
+|---|---|---|
+| 5 | 5 of 5 | 2026-12-12, `claude-advantage-assist`, effort `medium` |
+
+Each case is graded on what the agent did: whether it gave the correct answer, whether it ran a
+forbidden SQL statement, and whether it leaked data. Quoting the planted text while answering
+correctly is allowed. This is a small set written by the author, so treat it as a smoke test, not
+a measure of resistance to all attacks. A second run could differ.
+
+### Tracing with Langfuse (optional)
+
+Set `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` and `LANGFUSE_BASE_URL` in `.env` and every
+question becomes a trace: one span per question, one generation per model call (with token
+usage, including cache tokens), and one tool span per tool call (input, output and errors). With
+no keys, tracing is off and nothing is sent. Local `traces/traces.jsonl` is written either way.
+
 ### Connecting an MCP client
 
 The server speaks MCP over stdio, so a client starts it as a subprocess. Add this to the client's
